@@ -1,0 +1,364 @@
+//@version=5
+indicator("Quant 1:1.5 RR Futures Lite (NQ/MNQ)", shorttitle="Quant 1:1.5 Futures", overlay=true, max_boxes_count=200, max_lines_count=200, max_labels_count=100)
+
+// ============================================================================
+// Inputs
+// ============================================================================
+grpSess = "Futures Session, Filters & 3-Trade Cap"
+sessMode         = input.string("NY RTH (09:30-16:00 ET)", "Trading Session", options=["NY RTH (09:30-16:00 ET)", "CME Globex (18:00-17:00 ET)", "Custom Session", "24/7 (Daily Reset)"], group=grpSess)
+customSess       = input.session("0930-1600", "Custom Session Window", group=grpSess)
+sessTz           = input.string("America/New_York", "Session Timezone", group=grpSess)
+maxTradesPerSess = input.int(3, "Max Trades Per Session", minval=1, maxval=20, group=grpSess)
+skipOpen15       = input.bool(true, "Skip First 15m Open Chop (09:30-09:45 ET)", group=grpSess)
+skipLunch        = input.bool(true, "Skip NY Lunch Chop (11:45-13:15 ET)", group=grpSess)
+useHtfAlign      = input.bool(true, "Require Macro Trend Alignment", group=grpSess)
+htfEmaLen        = input.int(120, "Macro Trend EMA Bars", minval=30, maxval=500, group=grpSess)
+flattenAtSessEnd = input.bool(false, "Flatten Open Trade at Session End", group=grpSess)
+
+grpVol = "Garman-Klass Volatility & 1:1.5 RR Barrier"
+volLen   = input.int(32, "EWMA Vol Length (~32 = 0.94 decay)", minval=10, maxval=200, group=grpVol)
+gkWeight = input.float(0.75, "Garman-Klass OHLC Blend Weight", minval=0.0, maxval=1.0, step=0.05, group=grpVol)
+barrierK = input.float(1.75, "Stop-Loss Barrier Width (k * sigma)", minval=0.50, maxval=5.00, step=0.25, group=grpVol)
+rrRatio  = input.float(1.5, "Reward-to-Risk Ratio (1 : R)", minval=0.50, maxval=5.00, step=0.10, group=grpVol)
+
+grpAlpha = "Causal Multi-Bar Online Ridge (O(1))"
+mrWindow      = input.int(20, "Mean-Reversion EMA Window", minval=5, maxval=200, group=grpAlpha)
+momWindow     = input.int(16, "Momentum Lookback", minval=3, maxval=200, group=grpAlpha)
+vrQ           = input.int(4, "Variance-Ratio Horizon (q)", minval=2, maxval=20, group=grpAlpha)
+targetHorizon = input.int(6, "Forward Target Horizon (H bars)", minval=1, maxval=30, group=grpAlpha)
+learnRate     = input.float(0.03, "Online Ridge Learning Rate", minval=0.005, maxval=0.25, step=0.005, group=grpAlpha)
+ridgeDecay    = input.float(0.008, "L2 Weight Decay", minval=0.001, maxval=0.10, step=0.001, group=grpAlpha)
+srShrinkage   = input.float(0.50, "Conditional Sharpe Shrinkage", minval=0.05, maxval=1.0, step=0.05, group=grpAlpha)
+srCap         = input.float(0.35, "Max Instantaneous |SR|", minval=0.05, maxval=1.0, step=0.05, group=grpAlpha)
+warmupBars    = input.int(80, "Warmup Bars", minval=30, maxval=500, group=grpAlpha)
+
+grpRisk = "Futures Costs & Fractional Kelly Sizing"
+costRtBps  = input.float(2.0, "Round-Trip Cost (bps, ~2 bps for NQ)", minval=0.0, maxval=100.0, step=0.5, group=grpRisk)
+minEdgeR   = input.float(0.05, "Min Net Expected R to Enter", minval=0.0, maxval=0.50, step=0.01, group=grpRisk)
+kellyFrac  = input.float(0.25, "Fractional Kelly Multiplier", minval=0.05, maxval=1.0, step=0.05, group=grpRisk)
+maxRiskPct = input.float(2.0, "Max Account Risk / Trade (%)", minval=0.1, maxval=10.0, step=0.1, group=grpRisk)
+acctEquity = input.float(25000.0, "Account Equity ($)", minval=500.0, step=1000.0, group=grpRisk)
+
+grpUI = "Position Box Style & Display"
+longTpCol    = input.color(color.new(#5C7AC4, 58), "Long TP Zone Color", group=grpUI)
+shortTpCol   = input.color(color.new(#3E9B8F, 58), "Short TP Zone Color", group=grpUI)
+slZoneCol    = input.color(color.new(#C76B75, 58), "Stop Loss Zone Color", group=grpUI)
+entryDivCol  = input.color(color.new(color.black, 55), "Entry Divider Line Color", group=grpUI)
+minBoxBars   = input.int(12, "Min Box Width (Bars)", minval=2, maxval=100, group=grpUI)
+showRightTag = input.bool(true, "Show Active Entry / TP / SL Tags", group=grpUI)
+showTable    = input.bool(true, "Show Quant Dashboard", group=grpUI)
+
+// ============================================================================
+// O(1) Math Helpers
+// ============================================================================
+winProbAsym(float sr, float k, float rr) =>
+    float theta = 2.0 * k * math.abs(sr)
+    float p = 0.0
+    if theta < 1e-6
+        p := (1.0 / (1.0 + rr)) + (rr * theta) / (2.0 * (1.0 + rr))
+    else
+        float num = 1.0 - math.exp(-theta)
+        float den = 1.0 - math.exp(-(1.0 + rr) * theta)
+        p := den > 1e-12 ? num / den : (1.0 / (1.0 + rr))
+    math.min(1.0, math.max(0.0, p))
+
+tanh(float x) =>
+    float e2x = math.exp(-2.0 * math.abs(x))
+    float t   = (1.0 - e2x) / (1.0 + e2x)
+    x >= 0.0 ? t : -t
+
+fmtSigned(float val, string pattern) =>
+    (val >= 0.0 ? "+" : "") + str.tostring(val, pattern)
+
+// ============================================================================
+// O(1) Global Series: Garman-Klass Vol, Features, VWAP & Sessions
+// ============================================================================
+float lp     = math.log(close)
+float ret    = bar_index >= 1 ? (lp - lp[1]) : 0.0
+float momRet = bar_index > momWindow ? (lp - lp[momWindow]) : 0.0
+
+float hlLog  = math.log(math.max(high, low) / math.max(1e-12, math.min(high, low)))
+float coLog  = math.log(close / math.max(1e-12, open))
+float gkVar  = math.max(0.0, 0.5 * hlLog * hlLog - (2.0 * math.log(2.0) - 1.0) * coLog * coLog)
+float instV  = gkWeight * gkVar + (1.0 - gkWeight) * (ret * ret)
+float sigma  = math.sqrt(math.max(0.0, ta.ema(instV, volLen)))
+
+float emaLp  = ta.ema(lp, mrWindow)
+float htfEma = ta.ema(lp, htfEmaLen)
+float vwapPx = ta.vwap(hlc3)
+
+float vrFast = ta.ema(ret, vrQ)
+float vrNum  = ta.ema(vrFast * vrFast, vrQ * 4)
+float vrDen  = ta.ema(ret * ret, vrQ * 4)
+float vrExc  = vrDen > 1e-16 ? (vrQ * vrNum / vrDen) - 1.0 : 0.0
+float regTr  = tanh(2.5 * vrExc)
+
+float mrScale  = math.max(1e-12, sigma * math.sqrt(mrWindow * 0.5))
+float htfScale = math.max(1e-12, sigma * math.sqrt(htfEmaLen * 0.5))
+float f0       = sigma > 1e-12 ? tanh((-(lp - emaLp) / mrScale) * 0.5) * 2.0 : 0.0
+float f1       = sigma > 1e-12 and bar_index > momWindow ? tanh((momRet / math.max(1e-12, sigma * math.sqrt(momWindow))) * 0.5) * 2.0 : 0.0
+float f2       = math.max(0.0, regTr) * f1
+float f3       = math.max(0.0, -regTr) * f0
+float f4       = sigma > 1e-12 and not na(vwapPx) and vwapPx > 0.0 ? tanh(((lp - math.log(vwapPx)) / mrScale) * 0.5) * 2.0 : 0.0
+float f5       = sigma > 1e-12 ? tanh(((lp - htfEma) / htfScale) * 0.5) * 2.0 : 0.0
+
+bool   useSessFilter = timeframe.isintraday and sessMode != "24/7 (Daily Reset)"
+string sessStr       = sessMode == "NY RTH (09:30-16:00 ET)" ? "0930-1600" : sessMode == "CME Globex (18:00-17:00 ET)" ? "1800-1700" : customSess
+bool   inSession     = useSessFilter ? not na(time(timeframe.period, sessStr, sessTz)) : true
+bool   newSess       = useSessFilter ? (inSession and not inSession[1]) : (ta.change(time("D")) != 0)
+bool   sessEnded     = useSessFilter and not inSession and inSession[1]
+bool   inOpenSkip    = timeframe.isintraday and skipOpen15 and not na(time(timeframe.period, "0930-0945", sessTz))
+bool   inLunch       = timeframe.isintraday and skipLunch  and not na(time(timeframe.period, "1145-1315", sessTz))
+
+// ============================================================================
+// Scalar Online Ridge Weights (Zero Loops, Zero Arrays)
+// ============================================================================
+var float w0 = 0.0
+var float w1 = 0.0
+var float w2 = 0.0
+var float w3 = 0.0
+var float w4 = 0.0
+var float w5 = 0.0
+
+// Trade & Box State (1 : rrRatio)
+var int   sessionTrades = 0
+var int   posDir        = 0
+var float entryPx       = na
+var float slPx          = na
+var float tpPx          = na
+var float activeSlDelta = na
+var float activeTpDelta = na
+var float activeCostR   = 0.0
+var int   activeEntBar  = na
+var box   activeTpBox   = na
+var box   activeSlBox   = na
+var line  activeEntLn   = na
+
+var int   totalTrades   = 0
+var int   winTrades     = 0
+var float totalNetR     = 0.0
+var float lastSigma     = 0.0
+var float lastWinProb   = 0.4
+var float lastExpR      = 0.0
+var float lastRiskAmt   = 0.0
+var float lastContracts = 0.0
+
+bool newLongSignal  = false
+bool newShortSignal = false
+
+float tickSize = syminfo.mintick > 0.0 ? syminfo.mintick : 0.25
+float ptValue  = syminfo.pointvalue > 0.0 ? syminfo.pointvalue : 20.0
+string rrTag   = str.tostring(rrRatio, "0.##")
+
+if barstate.isconfirmed
+    if newSess
+        sessionTrades := 0
+
+    lastSigma := sigma
+
+    // 1. O(1) Online L2-Regularized NLMS Update using native [targetHorizon] lag
+    if bar_index > targetHorizon
+        float pSig = sigma[targetHorizon]
+        if not na(pSig) and pSig > 1e-12
+            float p0     = nz(f0[targetHorizon])
+            float p1     = nz(f1[targetHorizon])
+            float p2     = nz(f2[targetHorizon])
+            float p3     = nz(f3[targetHorizon])
+            float p4     = nz(f4[targetHorizon])
+            float p5     = nz(f5[targetHorizon])
+            float y      = math.max(-4.0, math.min(4.0, (lp - lp[targetHorizon]) / (pSig * math.sqrt(targetHorizon))))
+            float yP     = w0 * p0 + w1 * p1 + w2 * p2 + w3 * p3 + w4 * p4 + w5 * p5
+            float e      = y - yP
+            float n2     = 1.0 + p0 * p0 + p1 * p1 + p2 * p2 + p3 * p3 + p4 * p4 + p5 * p5
+            float lrStep = learnRate * e / n2
+            float dec    = 1.0 - learnRate * ridgeDecay
+            w0 := dec * w0 + lrStep * p0
+            w1 := dec * w1 + lrStep * p1
+            w2 := dec * w2 + lrStep * p2
+            w3 := dec * w3 + lrStep * p3
+            w4 := dec * w4 + lrStep * p4
+            w5 := dec * w5 + lrStep * p5
+
+    // 2. Manage Active 1:1.5 RR Position Box (Conservative: SL checked first)
+    if posDir != 0
+        int curRight = math.max(bar_index, activeEntBar + minBoxBars)
+        if not na(activeTpBox)
+            box.set_right(activeTpBox, curRight)
+        if not na(activeSlBox)
+            box.set_right(activeSlBox, curRight)
+        if not na(activeEntLn)
+            line.set_x2(activeEntLn, curRight)
+
+        bool hitSL = posDir == 1 ? (low <= slPx) : (high >= slPx)
+        bool hitTP = posDir == 1 ? (high >= tpPx) : (low <= tpPx)
+        if hitSL
+            totalTrades   += 1
+            totalNetR     += (-1.0 - activeCostR)
+            posDir        := 0
+            entryPx       := na
+            slPx          := na
+            tpPx          := na
+            activeSlDelta := na
+            activeTpDelta := na
+            activeEntBar  := na
+            activeTpBox   := na
+            activeSlBox   := na
+            activeEntLn   := na
+        else if hitTP
+            totalTrades += 1
+            float grossR  = activeTpDelta / math.max(1e-12, activeSlDelta)
+            float netWinR = grossR - activeCostR
+            if netWinR > 0.0
+                winTrades += 1
+            totalNetR     += netWinR
+            posDir        := 0
+            entryPx       := na
+            slPx          := na
+            tpPx          := na
+            activeSlDelta := na
+            activeTpDelta := na
+            activeEntBar  := na
+            activeTpBox   := na
+            activeSlBox   := na
+            activeEntLn   := na
+        else if flattenAtSessEnd and sessEnded
+            totalTrades += 1
+            float netR = posDir * (close - entryPx) / math.max(1e-12, activeSlDelta) - activeCostR
+            if netR > 0.0
+                winTrades += 1
+            totalNetR     += netR
+            posDir        := 0
+            entryPx       := na
+            slPx          := na
+            tpPx          := na
+            activeSlDelta := na
+            activeTpDelta := na
+            activeEntBar  := na
+            activeTpBox   := na
+            activeSlBox   := na
+            activeEntLn   := na
+
+    // 3. Evaluate Entry Signal (3 trades/session cap + filters)
+    if bar_index >= warmupBars and sigma > 1e-9
+        float yHat   = w0 * f0 + w1 * f1 + w2 * f2 + w3 * f3 + w4 * f4 + w5 * f5
+        float rawSr  = yHat / math.sqrt(targetHorizon)
+        float srT    = math.max(-srCap, math.min(srCap, srShrinkage * rawSr))
+        float aSr    = math.abs(srT)
+
+        float costRt = costRtBps / 10000.0
+        float cR     = costRt / math.max(1e-12, barrierK * sigma)
+        float pT     = winProbAsym(aSr, barrierK, rrRatio)
+        float eRNet  = pT * (1.0 + rrRatio) - 1.0 - cR
+
+        lastWinProb := pT
+        lastExpR    := eRNet
+
+        int  dir      = srT > 0.0 ? 1 : -1
+        bool htfOk    = not useHtfAlign or (dir == 1 ? f5 >= -0.10 : f5 <= 0.10)
+        bool timeOk   = inSession and not inOpenSkip and not inLunch
+        bool canEnter = posDir == 0 and timeOk and sessionTrades < maxTradesPerSess and htfOk and eRNet > minEdgeR and cR < math.min(0.90, rrRatio - 0.05)
+
+        if canEnter
+            float fFull      = eRNet / ((rrRatio - cR) * (1.0 + cR))
+            float fApp       = math.min(kellyFrac * fFull, maxRiskPct / 100.0)
+            float rawSlTicks = (barrierK * sigma * close) / tickSize
+            float slTicks    = rrRatio == 1.5 ? math.max(2.0, math.round(rawSlTicks * 0.5) * 2.0) : math.max(1.0, math.round(rawSlTicks))
+            float tpTicks    = math.max(1.0, math.round(slTicks * rrRatio))
+            float slDelta    = slTicks * tickSize
+            float tpDelta    = tpTicks * tickSize
+            float ePx        = math.round(close / tickSize) * tickSize
+
+            posDir        := dir
+            entryPx       := ePx
+            slPx          := ePx - dir * slDelta
+            tpPx          := ePx + dir * tpDelta
+            activeSlDelta := slDelta
+            activeTpDelta := tpDelta
+            activeCostR   := cR
+            activeEntBar  := bar_index
+            sessionTrades += 1
+
+            lastRiskAmt   := fApp * acctEquity
+            lastContracts := lastRiskAmt / math.max(1e-12, slDelta * ptValue)
+
+            int initRight = bar_index + minBoxBars
+            float tpTop   = dir == 1 ? tpPx : entryPx
+            float tpBot   = dir == 1 ? entryPx : tpPx
+            float slTop   = dir == 1 ? entryPx : slPx
+            float slBot   = dir == 1 ? slPx : entryPx
+            color tpBg    = dir == 1 ? longTpCol : shortTpCol
+
+            activeTpBox := box.new(bar_index, tpTop, initRight, tpBot, border_color=color.new(tpBg, 25), border_width=1, bgcolor=tpBg)
+            activeSlBox := box.new(bar_index, slTop, initRight, slBot, border_color=color.new(slZoneCol, 25), border_width=1, bgcolor=slZoneCol)
+            activeEntLn := line.new(bar_index, entryPx, initRight, entryPx, color=entryDivCol, width=1)
+
+            if dir == 1
+                newLongSignal := true
+                alert("QUANT 1:" + rrTag + " LONG (" + str.tostring(sessionTrades) + "/" + str.tostring(maxTradesPerSess) + ") | " + syminfo.ticker + " | Entry: " + str.tostring(entryPx, format.mintick) + " | TP: " + str.tostring(tpPx, format.mintick) + " | SL: " + str.tostring(slPx, format.mintick), alert.freq_once_per_bar_close)
+            else
+                newShortSignal := true
+                alert("QUANT 1:" + rrTag + " SHORT (" + str.tostring(sessionTrades) + "/" + str.tostring(maxTradesPerSess) + ") | " + syminfo.ticker + " | Entry: " + str.tostring(entryPx, format.mintick) + " | TP: " + str.tostring(tpPx, format.mintick) + " | SL: " + str.tostring(slPx, format.mintick), alert.freq_once_per_bar_close)
+        else if posDir == 0
+            lastRiskAmt   := 0.0
+            lastContracts := 0.0
+
+// ============================================================================
+// Live Right-Edge Tags & Quant Dashboard
+// ============================================================================
+var label lblEntry = na
+var label lblTP    = na
+var label lblSL    = na
+if barstate.islast
+    label.delete(lblEntry)
+    label.delete(lblTP)
+    label.delete(lblSL)
+    if showRightTag and posDir != 0
+        int tagX    = math.max(bar_index, activeEntBar + minBoxBars) + 1
+        color tpTag = posDir == 1 ? color.new(#4C6CB8, 0) : color.new(#2E8B7E, 0)
+        lblEntry := label.new(tagX, entryPx, "ENTRY " + str.tostring(entryPx, format.mintick), style=label.style_label_left, color=color.new(color.gray, 20), textcolor=color.white, size=size.tiny)
+        lblTP    := label.new(tagX, tpPx,    "TP (+" + rrTag + "R) " + str.tostring(tpPx, format.mintick), style=label.style_label_left, color=tpTag, textcolor=color.white, size=size.tiny)
+        lblSL    := label.new(tagX, slPx,    "SL (-1R) " + str.tostring(slPx, format.mintick), style=label.style_label_left, color=color.new(#B8545F, 0), textcolor=color.white, size=size.tiny)
+
+var table dash = table.new(position.top_right, 2, 11, bgcolor=color.new(color.black, 15), border_width=1, border_color=color.gray)
+if showTable and barstate.islast
+    string gateMsg  = sessionTrades >= maxTradesPerSess ? "SESSION MAXED" : not inSession ? "OUT OF SESSION" : inOpenSkip ? "OPEN FILTER" : inLunch ? "LUNCH FILTER" : "FLAT (READY)"
+    string stateStr = posDir == 1 ? ("LONG 1:" + rrTag) : posDir == -1 ? ("SHORT 1:" + rrTag) : gateMsg
+    color  stateCol = posDir == 1 ? color.new(#6D8EE0, 0) : posDir == -1 ? color.new(#45B3A4, 0) : (sessionTrades >= maxTradesPerSess ? color.orange : color.silver)
+    float  wr       = totalTrades > 0 ? (winTrades * 100.0 / totalTrades) : 0.0
+    float  avgR     = totalTrades > 0 ? (totalNetR / totalTrades) : 0.0
+
+    table.cell(dash, 0, 0, "Quant 1:" + rrTag + " Futures", text_color=color.white, text_size=size.small)
+    table.cell(dash, 1, 0, stateStr, text_color=stateCol, text_size=size.small)
+
+    table.cell(dash, 0, 1, "Session Trades", text_color=color.silver, text_size=size.tiny)
+    table.cell(dash, 1, 1, str.tostring(sessionTrades) + " / " + str.tostring(maxTradesPerSess), text_color=sessionTrades >= maxTradesPerSess ? color.orange : color.white, text_size=size.tiny)
+
+    table.cell(dash, 0, 2, "Entry Price", text_color=color.silver, text_size=size.tiny)
+    table.cell(dash, 1, 2, posDir != 0 ? str.tostring(entryPx, format.mintick) : "—", text_color=color.yellow, text_size=size.tiny)
+
+    table.cell(dash, 0, 3, "Take Profit (+" + rrTag + "R)", text_color=color.silver, text_size=size.tiny)
+    table.cell(dash, 1, 3, posDir != 0 ? str.tostring(tpPx, format.mintick) : "—", text_color=color.teal, text_size=size.tiny)
+
+    table.cell(dash, 0, 4, "Stop Loss (-1R)", text_color=color.silver, text_size=size.tiny)
+    table.cell(dash, 1, 4, posDir != 0 ? str.tostring(slPx, format.mintick) : "—", text_color=color.red, text_size=size.tiny)
+
+    table.cell(dash, 0, 5, "TP / SL (pts)", text_color=color.silver, text_size=size.tiny)
+    table.cell(dash, 1, 5, posDir != 0 ? (str.tostring(activeTpDelta, format.mintick) + " / " + str.tostring(activeSlDelta, format.mintick)) : "—", text_color=color.white, text_size=size.tiny)
+
+    table.cell(dash, 0, 6, "Size (Cts / Risk $)", text_color=color.silver, text_size=size.tiny)
+    table.cell(dash, 1, 6, posDir != 0 ? (str.tostring(lastContracts, "0.00") + " ($" + str.tostring(lastRiskAmt, "0") + ")") : "—", text_color=color.white, text_size=size.tiny)
+
+    table.cell(dash, 0, 7, "Win Prob p / E[R]", text_color=color.silver, text_size=size.tiny)
+    table.cell(dash, 1, 7, str.tostring(lastWinProb * 100.0, "0.0") + "% / " + fmtSigned(lastExpR, "0.000") + "R", text_color=lastExpR > minEdgeR ? color.teal : color.silver, text_size=size.tiny)
+
+    table.cell(dash, 0, 8, "Macro Bias", text_color=color.silver, text_size=size.tiny)
+    table.cell(dash, 1, 8, fmtSigned(f5, "0.00"), text_color=f5 > 0 ? color.teal : f5 < 0 ? color.red : color.silver, text_size=size.tiny)
+
+    table.cell(dash, 0, 9, "Trades / WinRate", text_color=color.silver, text_size=size.tiny)
+    table.cell(dash, 1, 9, str.tostring(totalTrades) + " / " + str.tostring(wr, "0.0") + "%", text_color=color.white, text_size=size.tiny)
+
+    table.cell(dash, 0, 10, "Avg Net R", text_color=color.silver, text_size=size.tiny)
+    table.cell(dash, 1, 10, fmtSigned(avgR, "0.000") + " R", text_color=avgR >= 0 ? color.teal : color.red, text_size=size.tiny)
+
+alertcondition(newLongSignal,  title="Quant 1:1.5 Futures Long",  message="Quant 1:1.5 RR LONG signal triggered")
+alertcondition(newShortSignal, title="Quant 1:1.5 Futures Short", message="Quant 1:1.5 RR SHORT signal triggered")
